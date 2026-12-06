@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Self-test for the pqc-migration scripts. Run this first on a new machine/agent.
+
+    python selftest.py
+
+Builds a throwaway fixture repo, checks that known RSA/ECC patterns ARE found, that
+already-migrated or harmless patterns are NOT flagged, and that the TLS output parser
+handles both old and new OpenSSL formats. Exits 0 if everything passes.
+"""
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import scan_repo  # noqa: E402
+import check_tls  # noqa: E402
+
+# (relative path, file content, rules that MUST appear, rules that must NOT appear)
+CASES = [
+    ("go/keys.go", 'k, _ := rsa.GenerateKey(rand.Reader, 2048)\nrsa.EncryptOAEP(h, r, &k.PublicKey, m, nil)\n'
+                   'ecdsa.GenerateKey(elliptic.P256(), rand.Reader)\n',
+     {"rsa-keygen", "rsa-encrypt", "ecc-keygen"}, set()),
+    ("java/Keys.java", 'KeyPairGenerator.getInstance("RSA");\nSignature.getInstance("SHA256withRSA");\n'
+                       'KeyAgreement.getInstance("ECDH");\n',
+     {"rsa-keygen", "rsa-sign", "kex-ecdh"}, set()),
+    ("cs/Keys.cs", 'var r = new RSACryptoServiceProvider(2048);\n', {"rsa-keygen"}, set()),
+    ("php/enc.php", 'openssl_public_encrypt($d, $out, $pub);\n', {"rsa-encrypt"}, set()),
+    ("rb/keys.rb", 'key = OpenSSL::PKey::RSA.new(2048)\nct = key.public_encrypt(data)\npt = key.private_decrypt(ct)\n',
+     {"rsa-keygen", "rsa-encrypt"}, set()),
+    ("rs/keys.rs", 'let k = RsaPrivateKey::new(&mut rng, 2048)?;\n', {"rsa-keygen"}, set()),
+    ("js/jwt.js", "jwt.sign(p, k, { algorithm: 'ES256' });\njwt.sign(p, k, { algorithm: 'RS256' });\n",
+     {"jwt-sig"}, set()),
+    ("sh/gen.sh", 'ssh-keygen -t ed25519\nopenssl genrsa -out k.pem 2048\n', {"ecc-keygen", "rsa-keygen"}, set()),
+    ("deploy/old.conf", 'ssl_protocols TLSv1.2;\n', {"tls-protocols"}, set()),
+    ("infra/lb.tf", 'ssl_policy = "ELBSecurityPolicy-2016-08"\n', {"tls-policy"}, set()),
+    ("infra/Dockerfile", 'FROM python:3.11.6-slim\n', {"old-runtime"}, set()),
+    ("infra/Dockerfile.ok", 'FROM node:24-alpine\n', set(), {"old-runtime"}),
+    ("k8s/ingress.yaml", '  nginx.ingress.kubernetes.io/ssl-protocols: "TLSv1.2"\n', {"tls-protocols"}, set()),
+    ("infra/Caddyfile", 'protocols tls1.2\n', {"tls-protocols"}, set()),
+    ("infra/haproxy.cfg", 'ssl-default-bind-options ssl-min-ver TLSv1.2\ncurves X25519:P-256\n',
+     {"tls-protocols", "tls-policy", "tls-groups"}, set()),
+    ("infra/envoy.yaml", 'tls_minimum_protocol_version: TLSv1_2\necdh_curves: X25519\n',
+     {"tls-protocols", "tls-groups"}, set()),
+    ("certs/server.pem", '-----BEGIN RSA PRIVATE KEY-----\nSUPERSECRETKEYMATERIAL\n-----END RSA PRIVATE KEY-----\n',
+     {"key-files"}, set()),
+    ("requirements.txt", 'cryptography==42.0.0\n', {"crypto-libs"}, set()),
+    ("pyproject.toml", 'dependencies = [\n  "jwcrypto >= 1.5.0",\n]\n', {"crypto-libs"}, set()),
+    ("go/pgp.go", 'openpgp.Encrypt(w, entities, nil, nil, nil)\n', {"pgp-encrypt"}, set()),
+    ("adv/csp.tf", 'routing_http_response_content_security_policy_header_value = null\n', set(), {"tls-policy"}),
+    ("tests/test_jwt.py", "alg = 'RS256'\n", {"jwt-sig"}, set()),
+    ("examples/enc.py", "rsa.encrypt(msg, pub)\n", {"rsa-encrypt"}, set()),
+    ("docs/notes.md", "We moved off RSA-OAEP and RS256.\n", {"rsa-encrypt", "jwt-sig"}, set()),
+    ("app/migrations/0001_init.py", "choices=[('RS256', 'RSA')]\n", {"jwt-sig"}, set()),
+    ("adv/config.json", '{"jwt_alg": "RS256"}\n', {"jwt-sig"}, set()),
+    ("adv/config.yml", 'alg: "RS256"\n', {"jwt-sig"}, set()),
+    ("adv/urls.py", 'u = "https://example.com/#RS256"\n', {"jwt-sig"}, set()),
+    ("adv/nginx.conf", 'ssl_protocols TLSv1.2; # legacy\n', {"tls-protocols"}, set()),
+    # ---- negatives: must NOT be flagged ----
+    (".gitignore", "ignored_dir/\n*.ignored\n", set(), set()),
+    ("ignored_dir/secret.js", "jwt.sign(p, k, { algorithm: 'RS256' });\n", set(), {"jwt-sig"}),
+    ("deploy/good.conf", 'ssl_protocols TLSv1.2 TLSv1.3;\n', set(), {"tls-protocols"}),
+    ("deploy/pq.conf", 'ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;\n',
+     {"tls-groups-pq"}, {"kex-ecdh", "tls-groups", "ecc-keygen"}),
+    ("py/safe.py", 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM\nAESGCM.generate_key(256)\n',
+     set(), {"rsa-keygen", "rsa-encrypt", "ecc-keygen", "kex-ecdh"}),
+    ("lock/requirements-dev.txt", 'ursa==1.0\n', set(), {"crypto-libs"}),
+    ("node_modules/x/a.js", "algorithm: 'RS256'\n", set(), {"jwt-sig"}),
+]
+
+SAMPLE_NEW = ("Negotiated TLS1.3 group: X25519MLKEM768\nNew, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384\n"
+              "    Protocol  : TLSv1.3\n    Cipher    : TLS_AES_256_GCM_SHA384\n")
+SAMPLE_OLD = "Server Temp Key: X25519, 253 bits\n    Protocol  : TLSv1.3\n    Cipher    : TLS_AES_128_GCM_SHA256\n"
+
+failures = []
+
+
+def check(name, ok, detail=""):
+    print(("PASS " if ok else "FAIL ") + name + (f"  ({detail})" if detail and not ok else ""))
+    if not ok:
+        failures.append(name)
+
+
+def main():
+    with tempfile.TemporaryDirectory() as root:
+        for rel, content, _, _ in CASES:
+            path = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+
+        findings, scanned = scan_repo.scan(root, [])
+        by_file = {}
+        for f in findings:
+            by_file.setdefault(f["file"].replace("\\", "/"), []).append(f)
+
+        for rel, _, must, must_not in CASES:
+            if rel == ".gitignore":
+                continue
+            got = {f["rule"] for f in by_file.get(rel, [])}
+            check(f"{rel}: expected {sorted(must) or 'nothing flagged'}",
+                  must <= got and not (must_not & got),
+                  f"got {sorted(got)}, forbidden hit {sorted(must_not & got)}")
+
+        # Check confidence, downweighting, dedupe, adversarial cases, and compact summary
+        test_hits = by_file.get("tests/test_jwt.py", [])
+        check("tests/ downweighted to low/INFO",
+              bool(test_hits) and all(h["confidence"] == "low" and h["severity"] == "INFO" for h in test_hits))
+        ex_hits = by_file.get("examples/enc.py", [])
+        check("examples/ downweighted to low/INFO",
+              bool(ex_hits) and all(h["confidence"] == "low" and h["severity"] == "INFO" for h in ex_hits))
+        doc_hits = by_file.get("docs/notes.md", [])
+        check("docs/ downweighted to low/INFO",
+              bool(doc_hits) and all(h["confidence"] == "low" and h["severity"] == "INFO" for h in doc_hits))
+        for adv_f in ("adv/config.json", "adv/config.yml", "adv/urls.py", "adv/nginx.conf"):
+            ah = by_file.get(adv_f, [])
+            check(f"adversarial {adv_f} not hidden", bool(ah) and all(h["confidence"] == "high" for h in ah))
+
+        js_hits = by_file.get("js/jwt.js", [])
+        check("dedupe counts repeated hits and records all lines",
+              len(js_hits) == 1 and js_hits[0]["count"] == 2 and js_hits[0]["lines"] == [1, 2])
+
+        full_md = scan_repo.render_markdown(findings, scanned, 50)
+        check("--full lists every deduped line number", "js/jwt.js:1,2" in full_md)
+        check("--full includes downweighted tests/examples/docs",
+              "tests/test_jwt.py:1" in full_md and "examples/enc.py:1" in full_md and "docs/notes.md:1" in full_md)
+
+        summary = scan_repo.render_summary(findings, scanned)
+        check("summary includes downweighted count", "Downweighted (low confidence" in summary)
+        check("default summary under 60 lines", len(summary.splitlines()) < 60, f"lines={len(summary.splitlines())}")
+
+        check("private key contents are never printed",
+              "SUPERSECRET" not in repr(findings) and
+              "SUPERSECRET" not in scan_repo.render_markdown(findings, scanned, 50) and
+              "SUPERSECRET" not in summary)
+        check("node_modules skipped", not any("node_modules" in f["file"] for f in findings))
+
+    new = check_tls.parse_handshake(SAMPLE_NEW)
+    check("TLS parser: OpenSSL 3.5 format", new.get("group") == "X25519MLKEM768" and new.get("protocol") == "TLSv1.3")
+    old = check_tls.parse_handshake(SAMPLE_OLD)
+    check("TLS parser: older OpenSSL format", old.get("group") == "X25519" and old.get("protocol") == "TLSv1.3")
+
+    # ---- Task 2: target parsing checks (offline) ----
+    target_ok = (
+        check_tls.parse_target("example.com") == ("example.com", 443)
+        and check_tls.parse_target("example.com:8443") == ("example.com", 8443)
+        and check_tls.parse_target("https://example.com:8443/api/v1?x=1") == ("example.com", 8443)
+        and check_tls.parse_target("https://example.com/path") == ("example.com", 443)
+        and check_tls.parse_target("[::1]:8443") == ("::1", 8443)
+        and check_tls.parse_target("https://[::1]:8443/health?a=b") == ("::1", 8443)
+    )
+    check("TLS target parser: host, URL, path/query, IPv6", target_ok)
+
+    bad_targets_ok = True
+    for bad in ("", "example.com:abc", "example.com:0", "example.com:70000", "https://:443"):
+        try:
+            check_tls.parse_target(bad)
+            bad_targets_ok = False
+        except ValueError:
+            pass
+    check("TLS target parser: rejects bad ports/empty host", bad_targets_ok)
+
+    # ---- Task 2: ERROR verdict when openssl is missing from PATH ----
+    old_path = os.environ.get("PATH", "")
+    try:
+        os.environ["PATH"] = ""
+        err_res = check_tls.check("example.com", 443)
+        check("check_tls: ERROR verdict when openssl missing from PATH",
+              err_res.get("verdict") == "ERROR", f"got {err_res}")
+    finally:
+        os.environ["PATH"] = old_path
+
+    # ---- Task 2: live OpenSSL 3.5+ s_server handshake tests (skip if < 3.5) ----
+    ver, ver_str = check_tls.openssl_version()
+    if ver is not None and ver >= (3, 5, 0):
+        with tempfile.TemporaryDirectory() as td:
+            cert, key = os.path.join(td, "c.pem"), os.path.join(td, "k.pem")
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                 "-keyout", key, "-out", cert, "-days", "1", "-nodes", "-subj", "/CN=localhost"],
+                check=True, capture_output=True,
+            )
+            srv_cases = [
+                ("PQ_KEY_EXCHANGE_OK", 18543, ["-tls1_3", "-groups", "X25519MLKEM768"], {"X25519MLKEM768"}),
+                ("CLASSICAL_ONLY (X25519)", 18544, ["-tls1_3", "-groups", "X25519"], {"X25519"}),
+                ("CLASSICAL_ONLY (rejects PQ -> P-256)", 18546, ["-tls1_3", "-groups", "P-256"], {"ECDH", "P-256", "prime256v1"}),
+                ("NO_TLS13", 18545, ["-no_tls1_3"], None),
+            ]
+            for label, port, flags, expected_groups in srv_cases:
+                expected_verdict = label.split()[0]
+                srv = subprocess.Popen(
+                    ["openssl", "s_server", "-accept", str(port), "-cert", cert, "-key", key, "-www"] + flags,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                time.sleep(0.4)
+                try:
+                    r = check_tls.check("127.0.0.1", port)
+                    ok = r.get("verdict") == expected_verdict and (
+                        expected_groups is None or r.get("group") in expected_groups
+                    )
+                    check(f"live s_server ({label})", ok,
+                          f"got verdict={r.get('verdict')} group={r.get('group')}")
+                finally:
+                    srv.terminate()
+                    srv.wait(timeout=5)
+    else:
+        print(f"SKIP live s_server PQ handshake tests (local OpenSSL {ver_str or 'not found'} < 3.5.0)")
+
+    # ---- Task 1: slash commands & install_commands.py checks ----
+    skill_dir = os.path.dirname(HERE)
+    cmd_root = os.path.join(skill_dir, "commands")
+    cmd_files = []
+    for dp, _, fns in os.walk(cmd_root):
+        for fn in fns:
+            if fn.endswith((".md", ".toml")):
+                cmd_files.append(os.path.join(dp, fn))
+    all_ref_ok = bool(cmd_files)
+    for cf in cmd_files:
+        txt = open(cf, encoding="utf-8").read()
+        if "SKILL.md" not in txt or not (
+            "scripts/scan_repo.py" in txt or "scripts/check_tls.py" in txt or "expand" in os.path.basename(cf)
+        ):
+            all_ref_ok = False
+    check("command files reference SKILL.md and target script", all_ref_ok, f"count={len(cmd_files)}")
+
+    blocks = ["VERDICT", "DO NOW", "PLAN LATER", "KEEP FLEXIBLE", "SKIPPED", "VERIFY", "NOT CHECKED"]
+    expand_files = [cf for cf in cmd_files if "expand" in os.path.basename(cf)]
+    expand_ok = len(expand_files) == 9
+    for ef in expand_files:
+        txt = open(ef, encoding="utf-8").read()
+        if not all(b in txt for b in blocks):
+            expand_ok = False
+    check("expand commands list all 7 report blocks consistently", expand_ok, f"files={len(expand_files)}")
+
+    skill_md_txt = open(os.path.join(skill_dir, "SKILL.md"), encoding="utf-8").read()
+    openai_yaml_txt = open(os.path.join(skill_dir, "agents", "openai.yaml"), encoding="utf-8").read()
+    manual_ok = (
+        "disable-model-invocation: true" in skill_md_txt
+        and "allow_implicit_invocation: false" in openai_yaml_txt
+    )
+    check("skill-folder variants enforce manual-only invocation", manual_ok)
+
+    inst_script = os.path.join(HERE, "install_commands.py")
+    with tempfile.TemporaryDirectory() as tmpdest:
+        res = subprocess.run(
+            [sys.executable, inst_script, "--agent", "all", "--dest", tmpdest, "--dry-run"],
+            capture_output=True, text=True,
+        )
+        expected_dirs = [".claude", ".codex", ".gemini", ".agent", ".cursor", ".github", ".windsurf", ".clinerules", ".roo", ".opencode"]
+        dry_ok = res.returncode == 0 and all(d in res.stdout for d in expected_dirs)
+        check("install_commands.py --dry-run works for all 10 agents", dry_ok, res.stdout + res.stderr)
+
+        g_res = subprocess.run(
+            [sys.executable, inst_script, "--agent", "gemini", "--dest", tmpdest],
+            capture_output=True, text=True,
+        )
+        no_gemini_skill = (
+            g_res.returncode == 0
+            and ".gemini/skills" not in g_res.stdout.replace("\\", "/")
+            and not os.path.exists(os.path.join(tmpdest, ".gemini", "skills"))
+            and os.path.isfile(os.path.join(tmpdest, ".gemini", "commands", "pqc", "scan.toml"))
+        )
+        check("install_commands.py never installs skill folder into .gemini/skills", no_gemini_skill, g_res.stdout)
+
+    # ---- Item 2: 7-block minimal report format check ----
+    sample_report = "\n".join([
+        "VERDICT: 1 urgent fix, 1 to plan, 1 to keep flexible.",
+        "",
+        "DO NOW",
+        "- nginx.conf -> add ssl_ecdh_curve X25519MLKEM768:X25519 -> stops recorded traffic decryption",
+        "- Dockerfile -> use OpenSSL 3.5+ base image -> required for hybrid key exchange",
+        "",
+        "PLAN LATER",
+        "- release script -> move to ML-DSA-65 -> once signing tools support it",
+        "",
+        "KEEP FLEXIBLE",
+        "- src/token.service.js -> read JWT alg from config -> makes future swap easy",
+        "",
+        "SKIPPED: 12 harmless hits (tests, docs, password hashing).",
+        "",
+        "VERIFY",
+        "- python scripts/check_tls.py yourdomain.com",
+        "",
+        "NOT CHECKED: TLS at your CDN/LB and cloud-managed keys.",
+        "",
+        'Say "expand DO NOW" (or any block) for details, exact diffs, or file locations.',
+    ])
+    rep_lines = sample_report.splitlines()
+    positions = [sample_report.index(b) for b in blocks]
+    do_now_section = sample_report.split("DO NOW\n", 1)[1].split("\n\nPLAN LATER", 1)[0]
+    do_now_items = [ln for ln in do_now_section.splitlines() if ln.startswith("- ")]
+    report_ok = (positions == sorted(positions) and len(do_now_items) <= 5 and len(rep_lines) <= 40)
+    check("7-block fixture report has blocks in order, <=5 DO NOW, <=40 lines", report_ok)
+
+    print()
+    if failures:
+        print(f"{len(failures)} check(s) FAILED: " + "; ".join(failures))
+        return 1
+    print("All self-tests passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

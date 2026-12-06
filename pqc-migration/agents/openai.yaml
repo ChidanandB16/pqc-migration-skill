@@ -1,0 +1,5 @@
+interface:
+  display_name: "PQC Migration"
+  short_description: "Audit repos and TLS endpoints for post-quantum readiness"
+policy:
+  allow_implicit_invocation: false

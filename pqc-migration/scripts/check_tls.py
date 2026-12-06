@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Check whether a live server negotiates post-quantum key exchange.
+
+Uses the local `openssl` CLI (stdlib only otherwise). To actually TEST the hybrid
+group, your local OpenSSL must be 3.5+ (older versions cannot offer ML-KEM, so the
+check reports that instead of giving a false "not supported").
+
+Usage:
+    python check_tls.py example.com            # port 443
+    python check_tls.py example.com:8443 --json
+"""
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+from urllib.parse import urlsplit
+
+PQ_GROUP = "X25519MLKEM768"
+
+
+def run(cmd, stdin=b"", timeout=20):
+    try:
+        p = subprocess.run(cmd, input=stdin, capture_output=True, timeout=timeout)
+        return p.returncode, p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        return 124, "timeout"
+    except FileNotFoundError:
+        return 127, "openssl not found"
+
+
+def openssl_version():
+    rc, out = run(["openssl", "version"])
+    m = re.search(r"OpenSSL\s+(\d+)\.(\d+)\.(\d+)", out)
+    return (tuple(int(x) for x in m.groups()), out.strip()) if m else (None, out.strip())
+
+
+def parse_handshake(text):
+    """Pull protocol, cipher and key-exchange group out of `openssl s_client` output."""
+    info = {}
+    m = re.search(r"Negotiated TLS1\.3 group:\s*(\S+)", text)
+    if m:
+        info["group"] = m.group(1)
+    else:
+        m = re.search(r"(?:Server|Peer) Temp Key:\s*([^,\n]+)", text)
+        if m and m.group(1).strip() != "<NULL>":
+            info["group"] = m.group(1).strip()
+    m = re.search(r"Protocol\s*:\s*(\S+)", text) or re.search(r"New,\s*(TLSv[\d.]+)", text)
+    if m:
+        info["protocol"] = m.group(1)
+    m = re.search(r"Cipher\s*:\s*(\S+)", text) or re.search(r"Cipher is\s+(\S+)", text)
+    if m:
+        info["cipher"] = m.group(1)
+    pem = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", text, re.S)
+    if pem:
+        info["_pem"] = pem.group(0)
+    return info
+
+
+def handshake_succeeded(info):
+    return bool(info.get("protocol")) and info.get("cipher") not in (None, "(NONE)", "0000")
+
+
+def parse_cert(pem):
+    rc, out = run(["openssl", "x509", "-noout", "-text"], stdin=pem.encode())
+    info = {}
+    m = re.search(r"Public Key Algorithm:\s*(\S+)", out)
+    if m:
+        info["cert_key_algorithm"] = m.group(1)
+    m = re.search(r"Public-Key:\s*\((\d+) bit\)", out)
+    if m:
+        info["cert_key_bits"] = int(m.group(1))
+    m = re.search(r"ASN1 OID:\s*(\S+)", out)
+    if m:
+        info["cert_curve"] = m.group(1)
+    m = re.search(r"Signature Algorithm:\s*(\S+)", out)
+    if m:
+        info["cert_signature"] = m.group(1)
+    m = re.search(r"Not After\s*:\s*(.+)", out)
+    if m:
+        info["cert_expires"] = m.group(1).strip()
+    return info
+
+
+def handshake(host, port, groups=None):
+    cmd = ["openssl", "s_client", "-connect", f"{host}:{port}", "-servername", host,
+           "-tls1_3", "-showcerts"]
+    if groups:
+        cmd += ["-groups", groups]
+    rc, out = run(cmd)
+    return rc, out
+
+
+def check(host, port):
+    result = {"host": host, "port": port, "notes": []}
+    if not shutil.which("openssl"):
+        result["verdict"] = "ERROR"
+        result["notes"].append("openssl CLI not found on this machine.")
+        return result
+
+    ver, ver_str = openssl_version()
+    result["local_openssl"] = ver_str
+    can_test_pq = ver is not None and ver >= (3, 5, 0)
+
+    if can_test_pq:
+        rc, out = handshake(host, port, groups=PQ_GROUP)
+        info = parse_handshake(out)
+        if info.get("group") and "MLKEM" in info["group"].upper() and handshake_succeeded(info):
+            result["verdict"] = "PQ_KEY_EXCHANGE_OK"
+            result["notes"].append(f"Server negotiated {info['group']} (hybrid post-quantum).")
+        else:
+            # Retry with defaults so we can say what it does negotiate
+            rc2, out2 = handshake(host, port)
+            info2 = parse_handshake(out2)
+            if handshake_succeeded(info2):
+                info = info2
+                result["verdict"] = "CLASSICAL_ONLY"
+                result["notes"].append(
+                    f"Server does not accept {PQ_GROUP}; it negotiated {info.get('group', 'a classical group')}. "
+                    "Enable hybrid PQ key exchange (see references/replacements.md).")
+            else:
+                result["verdict"] = "NO_TLS13"
+                result["notes"].append(
+                    "TLS 1.3 handshake failed. Hybrid PQ key exchange needs TLS 1.3, "
+                    "or the host/port is unreachable.")
+    else:
+        rc, out = handshake(host, port)
+        info = parse_handshake(out)
+        result["verdict"] = "UNTESTABLE_LOCALLY"
+        result["notes"].append(
+            f"Local OpenSSL is older than 3.5 ({ver_str}), so it cannot offer ML-KEM and the "
+            f"PQ test was skipped. Upgrade OpenSSL, or check with a browser-based tool "
+            f"(e.g. Cloudflare Radar's PQ check) or `curl --curves {PQ_GROUP}` on a PQ-capable curl.")
+        if not handshake_succeeded(info):
+            result["verdict"] = "NO_TLS13"
+            result["notes"].append("TLS 1.3 handshake failed: host unreachable or TLS 1.3 not enabled.")
+        else:
+            result["notes"].append(f"Classical handshake works: {info.get('protocol')}, group {info.get('group', '?')}.")
+
+    pem = info.pop("_pem", None)
+    result.update({k: v for k, v in info.items()})
+    if pem:
+        result.update(parse_cert(pem))
+        algo = result.get("cert_key_algorithm", "")
+        if "rsa" in algo.lower() or "ec" in algo.lower() or "ed25519" in algo.lower():
+            result["notes"].append(
+                f"Certificate key is {algo} ({result.get('cert_key_bits', '?')} bit): classical. "
+                "That is expected today: PQ certificates are not supported by mainstream browsers yet. "
+                "Authentication is the less urgent half of the migration.")
+    return result
+
+
+def parse_target(target):
+    """Parse host/URL/IPv6 target into (host, port). Raises ValueError on bad input."""
+    raw = target.strip()
+    if not raw:
+        raise ValueError("empty target")
+    parsed = urlsplit(raw if "://" in raw else f"//{raw}")
+    host = parsed.hostname
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid port in target {target!r}") from exc
+    if not host:
+        raise ValueError(f"missing host in target {target!r}")
+    if port is None:
+        port = 443
+    if not (1 <= port <= 65535):
+        raise ValueError(f"port out of range (1-65535): {port}")
+    return host, port
+
+
+def main():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("target", help="host, host:port, [ipv6]:port, or https://host:port/path")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+
+    try:
+        host, port = parse_target(args.target)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    res = check(host, port)
+
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"# TLS PQ check: {res['host']}:{res['port']}")
+        print(f"Verdict: {res['verdict']}")
+        for k in ("local_openssl", "protocol", "cipher", "group",
+                  "cert_key_algorithm", "cert_key_bits", "cert_curve", "cert_signature", "cert_expires"):
+            if k in res:
+                print(f"{k}: {res[k]}")
+        for n in res["notes"]:
+            print(f"- {n}")
+    return 0 if res["verdict"] in ("PQ_KEY_EXCHANGE_OK", "UNTESTABLE_LOCALLY") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

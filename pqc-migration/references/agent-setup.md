@@ -1,0 +1,73 @@
+# Using this skill in any coding agent
+
+`SKILL.md` (YAML frontmatter + markdown) is an open format that many coding agents load.
+The scripts are plain Python 3.8+ with no installs, and `check_tls.py` also needs the
+`openssl` CLI. Nothing here is tied to one vendor.
+
+## Install
+
+Easiest: the open `skills` CLI auto-detects installed agents:
+
+    npx skills add ./pqc-migration            # from the unzipped folder
+    npx skills add ./pqc-migration -g         # global, for all projects
+
+Or copy the `pqc-migration/` folder yourself into the agent's skills directory. Typical
+locations (they differ by agent and version: confirm in your agent's docs):
+
+| Agent | Project folder | Global folder |
+|---|---|---|
+| Claude Code | `.claude/skills/` | `~/.claude/skills/` |
+| Antigravity | `.agent/skills/` | `~/.gemini/antigravity/skills/` |
+| Gemini CLI | `.gemini/skills/` or `.agents/skills/` | `~/.gemini/skills/` |
+| Codex | `.codex/skills/` or `.agents/skills/` | `~/.codex/skills/` |
+| Cursor | `.cursor/skills/` or `.agents/skills/` | `~/.cursor/skills/` |
+| GitHub Copilot | `.github/skills/` | `~/.copilot/skills/` |
+
+Claude.ai: upload the `.skill` file (Settings, Skills) or tap Save skill on the file card.
+
+## Agents without skill support
+
+Copy the `pqc-migration/` folder into the repo (for example `tools/pqc-migration/`) and add
+this to `AGENTS.md`, `GEMINI.md`, `CLAUDE.md` or your Cursor rules file:
+
+    For post-quantum / RSA / "quantum-safe" questions, follow
+    tools/pqc-migration/SKILL.md. Run its scripts with `python`.
+
+## First run on any machine
+
+    python scripts/selftest.py        # must print "All self-tests passed."
+    python scripts/scan_repo.py .
+
+Use `python3` on macOS/Linux and `python` on Windows. Script paths in `SKILL.md` are relative
+to the skill folder, so run them from there or use the absolute path.
+
+## Windows notes
+
+- `check_tls.py` needs `openssl` on PATH. Git for Windows ships one in
+  `C:\Program Files\Git\usr\bin`. For the PQ test it must be 3.5+, otherwise the script
+  says `UNTESTABLE_LOCALLY`.
+- Scripts force UTF-8 output, so the legacy console codepage won't crash them.
+
+## Slash commands (manual-only)
+
+`SKILL.md` sets `disable-model-invocation: true` and `agents/openai.yaml` sets
+`policy.allow_implicit_invocation: false`, so the skill never auto-activates from
+conversation matching. Pre-built slash commands live in `commands/` and delegate to `SKILL.md`:
+
+| Agent | Command syntax | File location (project / global) | Manual-only mechanism | Verification |
+|---|---|---|---|---|
+| **Claude Code** | `/pqc-scan`, `/pqc-tls`, `/pqc-expand` | `.claude/commands/` / `~/.claude/commands/` | Command files only + `disable-model-invocation: true` in `SKILL.md` | Format verified (`code.claude.com`); not live-invoked |
+| **Codex CLI** | `$pqc-migration` (or `/skills`) | `.codex/skills/pqc-migration/` / `~/.codex/skills/pqc-migration/` | `agents/openai.yaml` `allow_implicit_invocation: false` | Policy verified (OpenAI Codex docs); not live-invoked |
+| **Gemini CLI** | `/pqc:scan`, `/pqc:tls`, `/pqc:expand` | `.gemini/commands/pqc/` / `~/.gemini/commands/pqc/` | `.toml` command files only (no auto-activating skill) | Format verified (`geminicli.com`); not live-invoked |
+| **Antigravity** | `/pqc-scan`, `/pqc-tls`, `/pqc-expand` | `.agent/workflows/` / `~/.gemini/config/global_workflows/` | `.agent/workflows/*.md` files only | Path verified in local `migrate-workflows` skill; arg interpolation unverified |
+| **Cursor** | `/pqc-scan`, `/pqc-tls`, `/pqc-expand` | `.cursor/commands/` / `~/.cursor/commands/` | Command files only + `disable-model-invocation: true` in `SKILL.md` | Format verified (Cursor docs); not live-invoked |
+| **GitHub Copilot (VS Code)** | `/pqc-scan`, `/pqc-tls`, `/pqc-expand` | `.github/prompts/*.prompt.md` / IDE profile | `.prompt.md` files only (skills auto-discover; prompts are manual `/`) | Project format verified (GitHub Docs); global IDE path unverified |
+| **Windsurf** | `/pqc-scan`, `/pqc-tls`, `/pqc-expand` | `.windsurf/workflows/` / `~/.codeium/windsurf/global_workflows/` | `.windsurf/workflows/*.md` files only | Project format verified (Windsurf docs); global path unverified |
+| **Cline** | `/pqc-scan.md`, `/pqc-tls.md`, `/pqc-expand.md` | `.clinerules/workflows/` / `~/Documents/Cline/Workflows/` | `.clinerules/workflows/*.md` files only (on-demand `/` load) | Project format verified (Cline docs); global path unverified |
+| **Roo Code** | `/pqc-scan`, `/pqc-tls`, `/pqc-expand` | `.roo/commands/` / `~/.roo/commands/` | `.roo/commands/*.md` files only | Format verified (Roo Code docs); not live-invoked |
+| **OpenCode** | `/pqc-scan`, `/pqc-tls`, `/pqc-expand` | `.opencode/commands/` / `~/.config/opencode/commands/` | `.opencode/commands/*.md` files only | Format verified (`opencode.ai` docs); not live-invoked |
+
+Install into a project (or pass `--global` for user home, `--dry-run` to preview, `--force` to overwrite):
+
+    python scripts/install_commands.py --agent all --dest /path/to/project
+    python scripts/install_commands.py --agent codex --global --dry-run

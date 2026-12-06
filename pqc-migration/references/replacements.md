@@ -1,0 +1,82 @@
+# RSA/ECC to post-quantum: replacement guide
+
+Contents: mapping table, deployment recipes, library notes, pitfalls, verification.
+
+Support changes quickly. Before giving advice on browser, CA, or library support, do a
+quick web search for the current state and tell the user what you verified.
+
+## 1. What replaces what
+
+| Today | Replace with | Standard | Priority |
+|---|---|---|---|
+| RSA/ECDH key exchange in TLS | Hybrid `X25519MLKEM768` (X25519 + ML-KEM-768) | FIPS 203 + IETF TLS hybrid | **Now** |
+| RSA-OAEP / RSA key wrapping / ECIES | Hybrid KEM (ML-KEM-768 + X25519), derive key with HKDF, encrypt with AES-256-GCM (HPKE-style) | FIPS 203 | **Now** |
+| SSH key exchange | OpenSSH hybrid `mlkem768x25519-sha256` (supported in 9.9+, default in 10.0+) | - | **Now** (upgrade) |
+| RSA/ECDSA TLS certificate | Keep for now. ML-DSA-65 later, once CAs and browsers support it | FIPS 204 | Wait, stay agile |
+| JWT `RS256` / `ES256` | Keep, but make `alg` configurable. Move to ML-DSA in JOSE/COSE once finalized | FIPS 204 | Plan |
+| Code signing, firmware, signed documents | ML-DSA-65, or SLH-DSA (hash-based, most conservative). LMS/XMSS for firmware | FIPS 204 / 205, SP 800-208 | **Plan soon** (long-lived) |
+| AES-128 | AES-256 | - | Cheap upgrade |
+| SHA-256 | Fine. Use SHA-384+ where long-term margin matters | - | Optional |
+
+Rule of thumb: anything **confidential** that must stay secret for years is urgent
+(attackers can record it now). Anything that is only **authentication** can wait until the
+ecosystem supports it, but must be made *swappable* now.
+
+Always use hybrids for key exchange (classical + PQ together) so you stay safe if either
+algorithm is later broken. Default parameter sets: ML-KEM-768, ML-DSA-65.
+
+## 2. Deployment recipes (TLS key exchange)
+
+All need TLS 1.3 enabled.
+
+- **Cloudflare / managed CDN**: usually already on at the edge. The origin connection may
+  not be: check it separately.
+- **nginx** (built against OpenSSL 3.5+): `ssl_protocols TLSv1.2 TLSv1.3;` and
+  `ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;`
+- **Apache** (OpenSSL 3.5+): `SSLOpenSSLConfCmd Groups X25519MLKEM768:X25519:secp256r1`
+- **Caddy / any Go server**: Go 1.24+ enables the hybrid by default: just rebuild with a
+  recent Go.
+- **AWS ALB/NLB/CloudFront**: post-quantum TLS security policies exist. Look up the current
+  policy names in the AWS docs, as they change.
+- **Node.js**: check `node -p process.versions.openssl`. You need 3.5+ for hybrid groups.
+  Often easiest to terminate TLS at nginx/CDN.
+- **Java**: JDK 24+ ships ML-KEM/ML-DSA APIs. Check release notes for hybrid TLS support
+  in your JDK.
+
+## 3. Library notes (verify versions)
+
+- **OpenSSL 3.5+**: ML-KEM, ML-DSA, SLH-DSA, hybrid TLS groups. First choice for C/C++ stacks.
+- **BoringSSL / AWS-LC**: used by Chrome / AWS. Rust via `aws-lc-rs` with rustls.
+- **Go**: `crypto/mlkem` in the standard library (1.24+).
+- **Bouncy Castle**: Java/C# ML-KEM and ML-DSA.
+- **liboqs** (Open Quantum Safe) and its language bindings: good for experiments and
+  prototyping. Check maturity before production use.
+- **Never implement the algorithms yourself.** Use a maintained, preferably FIPS-validated
+  library.
+
+## 4. Pitfalls
+
+- **Bigger handshakes**: ML-KEM keys are ~1 KB vs 32 bytes for X25519. Some old
+  middleboxes and firewalls break on large ClientHello messages. Test from several networks
+  and watch for connection failures after rollout.
+- **Mobile latency**: extra bytes cost more on slow links. Measure p95 handshake time.
+- **Certificates are much bigger**: ML-DSA signatures and keys are ~40x ECDSA size, which is
+  why certificate migration is the slow part. Don't promise a date.
+- **HTTP/3 (QUIC)**: same hybrid groups apply: check UDP path and library support.
+- **Don't drop the classical half** of a hybrid. Don't downgrade TLS versions to "fix" a
+  test.
+- **Crypto agility**: put algorithm names in config, not scattered through code, so the
+  next swap is a config change.
+
+## 5. Verification
+
+- Live server: `python scripts/check_tls.py yourdomain.com` (needs local OpenSSL 3.5+ to
+  test the hybrid group).
+- Handshake by hand (OpenSSL 3.5+):
+  `openssl s_client -connect host:443 -tls1_3 -groups X25519MLKEM768 </dev/null`
+  and look for `Negotiated TLS1.3 group: X25519MLKEM768`.
+- Browser: Cloudflare Radar's post-quantum page shows whether your browser negotiates a
+  PQ group.
+- Certificate type: `openssl x509 -in cert.pem -noout -text | grep -E "Public Key Algorithm|Signature Algorithm"`
+- Re-run `scripts/scan_repo.py` after changes. HIGH findings should go to zero or be
+  explicitly justified.

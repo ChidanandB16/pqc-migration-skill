@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+"""Scan a repository for quantum-vulnerable cryptography (RSA, ECC, DH).
+
+Heuristic, regex-based, stdlib only. Findings are LEADS for review, not proof.
+
+Usage:
+    python scan_repo.py <repo_path> [--json] [--full] [--max-per-rule N]
+                        [--fail-on LEVEL] [--exclude GLOB ...]
+
+Severity reflects "harvest now, decrypt later" (HNDL) risk:
+    HIGH   - key exchange / encryption: recorded traffic or data can be broken later
+    MEDIUM - signatures / certs: only breakable once a quantum computer exists
+    LOW    - config or library hints worth checking
+    INFO   - context (key files, crypto libraries, PQC already present, or downweighted)
+"""
+import argparse
+import fnmatch
+import json
+import os
+import re
+import sys
+from collections import defaultdict
+
+SKIP_DIRS = {
+    ".git", "node_modules", "venv", ".venv", "env", "dist", "build", "vendor",
+    "__pycache__", ".idea", ".gradle", "target", ".next", ".tox", "site-packages",
+    "Pods", ".dart_tool", ".terraform",
+}
+SKIP_FILES = {
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "Pipfile.lock",
+    "go.sum", "Cargo.lock", "composer.lock", "Gemfile.lock",
+}
+MAX_BYTES = 1_000_000
+SEV_ORDER = {"HIGH": 0, "MEDIUM": 1, "LOW": 2, "INFO": 3}
+
+MANIFESTS = ["package.json", "requirements*.txt", "pyproject.toml", "go.mod", "pom.xml",
+             "build.gradle*", "Cargo.toml", "Gemfile", "composer.json", "*.csproj"]
+DOCKER_FILES = ["Dockerfile*", "docker-compose*.yml", "docker-compose*.yaml"]
+
+# (id, category, severity, regex, note, optional filename globs)
+RULES = [
+    # ---- Key exchange (HNDL: highest priority) ----
+    ("kex-ecdh", "key-exchange", "HIGH",
+     r"\b(createECDH|createDiffieHellman|ECDH|X25519|x25519|dh\.generate_parameters|KeyAgreement\.getInstance)\b",
+     "Classical key agreement. Use a hybrid (X25519MLKEM768) or ML-KEM instead.", None),
+    ("tls-groups", "key-exchange", "HIGH",
+     r"(ssl_ecdh_curve|ssl_conf_command\s+Groups|SSLOpenSSLConfCmd\s+Groups|ecdhCurve|ecdh_curves|CurvePreferences|supported_groups|\bcurves\s+[A-Za-z0-9:_-]+)",
+     "TLS group/curve config. Make sure X25519MLKEM768 is listed first (needs TLS 1.3 + OpenSSL 3.5+/BoringSSL/Go 1.24+).", None),
+    ("tls-protocols", "key-exchange", "HIGH",
+     r"(ssl_protocols[^;\n]*|(min_?version|MinVersion|tls_minimum_protocol_version|minProtocolVersion|ssl-min-ver)[^\n]*TLS[^\n]*|ssl_min_version[^\n]*|nginx\.ingress\.kubernetes\.io/ssl-protocols[^\n]*|protocols\s+tls1\.[012]\b|TLSv1\.[012]\b|TLSv1_[012]\b|TLSv1\.2\b)",
+     "TLS version config without TLS 1.3. Hybrid PQ key exchange only works on TLS 1.3: enable it.", None),
+
+    ("tls-policy", "key-exchange", "LOW",
+     r"\b(ssl_policy|(?<!content_)security_policy|ELBSecurityPolicy|SslPolicy|minimum_protocol_version|MinimumProtocolVersion|minimum_tls_version|min_tls_version|tlsMinVersion|ssl-default-bind-options|nginx\.ingress\.kubernetes\.io/ssl-ciphers)\b",
+     "Managed or proxy TLS policy. Check whether a post-quantum policy / TLS 1.3 hybrid group is enabled.", None),
+
+    ("old-runtime", "key-exchange", "LOW",
+     r"^\s*FROM\s+(?:node:(?:1[0-9]|20)\b|python:(?:2\.|3\.(?:[6-9]|10|11)\b))",
+     "Older container base image likely ships OpenSSL < 3.5 (no ML-KEM TLS). Pin a runtime with OpenSSL 3.5+.", DOCKER_FILES),
+
+    # ---- Encryption with asymmetric keys (HNDL) ----
+    ("rsa-encrypt", "encryption", "HIGH",
+     r"(\bpublicEncrypt|\bprivateDecrypt|RSA/ECB|RSA/NONE|Cipher\.getInstance\(\s*[\"']RSA|\bPKCS1_OAEP|\bPKCS1_v1_5|\bEncryptOAEP|\bDecryptOAEP|\bEncryptPKCS1v15|\bOAEPWith|\bRSA_public_encrypt|\bRSA_private_decrypt|\brsa\.encrypt|\brsa\.decrypt|\bJSEncrypt|RSA-OAEP|RSA1_5|RSA-OAEP-256|\bopenssl_public_encrypt|\bopenssl_private_decrypt|\.public_encrypt\b|\.private_decrypt\b|\bPkcs1v15Encrypt|Oaep::new)",
+     "RSA used to encrypt data or wrap keys. Harvestable. Move to hybrid KEM (ML-KEM + AES-256-GCM, e.g. HPKE).", None),
+    ("pgp-encrypt", "encryption", "HIGH",
+     r"(\bopenpgp\.Encrypt|\bopenpgp\.ReadMessage|go-crypto/openpgp|\bopenpgpjs\b|\bPGPainless\b|org\.bouncycastle\.openpgp|\bpython-gnupg\b|\bgnupg\.GPG\b|\bgpg\s+(?:-e|--encrypt|-d|--decrypt)\b)",
+     "OpenPGP/GPG encryption uses classical RSA/ECC keys. Harvestable. Plan migration to ML-KEM or PQ age.", None),
+
+    # ---- Key generation (RSA / ECC) ----
+    ("rsa-keygen", "key-generation", "MEDIUM",
+     r"(rsa\.generate_private_key|RSA\.generate|rsa\.GenerateKey|generateKeyPair(Sync)?\(\s*[\"']rsa|KeyPairGenerator\.getInstance\(\s*[\"']RSA|openssl\s+genrsa|-newkey\s+rsa|rsa:\d{3,4}|ssh-keygen[^\n]*-t\s+rsa|NodeRSA|node-rsa|RSA_generate_key|RSACryptoServiceProvider|RSA\.Create|openssl_pkey_new|OpenSSL::PKey::RSA|RsaPrivateKey::new|RsaKeyPairGenerator)",
+     "RSA key generation. Inventory what the key protects and plan a PQ replacement (see references).", None),
+    ("ecc-keygen", "key-generation", "MEDIUM",
+     r"(ec\.generate_private_key|ecdsa\.GenerateKey|elliptic\.P(256|384|521)|KeyPairGenerator\.getInstance\(\s*[\"']EC|ed25519\.GenerateKey|Ed25519PrivateKey|generateKeyPair(Sync)?\(\s*[\"'](ec|ed25519)|openssl\s+ecparam|ECDsa\.Create|ECDiffieHellman|p256::|p384::|SigningKey::random|ssh-keygen[^\n]*-t\s+(ecdsa|ed25519))",
+     "Elliptic-curve keys are also broken by Shor's algorithm. Treat like RSA.", None),
+
+    # ---- Signatures ----
+    ("jwt-sig", "signature", "MEDIUM",
+     r"\b(RS256|RS384|RS512|PS256|PS384|PS512|ES256|ES384|ES512|EdDSA)\b",
+     "JWT/JOSE signature algorithm. Short-lived auth tokens: lower urgency. Keep the algorithm configurable.", None),
+    ("rsa-sign", "signature", "MEDIUM",
+     r"(SignPKCS1v15|SignPSS|SHA\d+withRSA|SHA\d+withECDSA|createSign\(|createVerify\(|RSA_sign|rsa\.sign|rsa\.verify|ssh-rsa|ecdsa-sha2)",
+     "Classical signing/verification. Long-lived signatures (code, firmware, documents) are higher priority.", None),
+    ("codesign", "signature", "MEDIUM",
+     r"(gpg\s+--sign|cosign\s+sign|signtool|jarsigner|codesign\s|minisign|openssl\s+dgst\s+-sign)",
+     "Code/artifact signing. Long-lived: plan ML-DSA / SLH-DSA (or hybrid) as tooling matures.", None),
+
+    # ---- Key / cert material ----
+    ("key-files", "key-material", "INFO",
+     r"(-----BEGIN RSA PRIVATE KEY-----|-----BEGIN EC PRIVATE KEY-----|-----BEGIN CERTIFICATE-----|ssh-rsa AAAA|ecdsa-sha2-nistp\d+ AAAA)",
+     "Key or certificate file in repo. Check algorithm with `openssl x509 -noout -text`. Private keys should not be committed.", None),
+
+    # ---- Libraries ----
+    ("crypto-libs", "library", "INFO",
+     r"(?i)(?<![\w.-])[\"']?[\w./-]*(?:crypto|jwt|jose|jwk|pgp|gpg|ssl|tls|\brsa|ecdsa|x509)[\w./-]*[\"']?\s*(?:[:=<>~^\"']|\sv\d)",
+     "Crypto library dependency. Check whether the pinned version has ML-KEM/ML-DSA support.", MANIFESTS),
+
+    # ---- PQC already present (good news) ----
+    ("pqc-present", "pqc-present", "INFO",
+     r"(ML-?KEM|MLKEM|Kyber|ML-?DSA|Dilithium|SLH-?DSA|SPHINCS|X25519MLKEM768|liboqs|oqs-provider|crypto/mlkem|pqcrypto)",
+     "Post-quantum crypto already referenced here.", None),
+]
+
+PQ_LINE = re.compile(r"ML-?KEM|MLKEM|Kyber", re.IGNORECASE)
+TLS13_LINE = re.compile(r"TLSv?1[._]3|TLS13|\b1\.3\b|tls1\.3", re.IGNORECASE)
+PQ_SUPPRESS = {"kex-ecdh", "tls-groups", "ecc-keygen"}
+COMMENT_LINE = re.compile(r"^\s*(?:#|//|/\*|\*|<!--|;)")
+DOC_EXTS = (".md", ".rst", ".txt", ".1", ".ronn", ".html", ".adoc")
+
+COMPILED = [(i, c, s, re.compile(p, re.IGNORECASE if i in {"tls-protocols", "old-runtime"} else 0), n, g)
+            for i, c, s, p, n, g in RULES]
+
+
+def is_binary(chunk: bytes) -> bool:
+    return b"\x00" in chunk
+
+
+def load_gitignore(root: str):
+    """Load simple .gitignore patterns from the repository root."""
+    gi = os.path.join(root, ".gitignore")
+    patterns = []
+    if not os.path.isfile(gi):
+        return patterns
+    try:
+        with open(gi, encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or line.startswith("!"):
+                    continue
+                patterns.append(line.lstrip("/"))
+    except OSError:
+        pass
+    return patterns
+
+
+def is_gitignored(rel_posix: str, name: str, is_dir: bool, patterns) -> bool:
+    for pat in patterns:
+        clean = pat.rstrip("/")
+        if pat.endswith("/"):
+            if is_dir and (fnmatch.fnmatch(name, clean) or fnmatch.fnmatch(rel_posix, clean)):
+                return True
+            if rel_posix.startswith(clean + "/"):
+                return True
+        else:
+            if fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(rel_posix, pat):
+                return True
+    return False
+
+
+def classify_path(rel: str) -> str:
+    """Classify relative path into vendored, tests, docs, infra, or src."""
+    p = rel.replace("\\", "/").lower()
+    parts = p.split("/")
+    base = parts[-1]
+    if any(seg in ("vendor", "node_modules", "third_party") for seg in parts[:-1]):
+        return "vendored"
+    if (any(seg in ("test", "tests", "__tests__", "spec", "fixtures", "testdata") for seg in parts[:-1])
+            or base.endswith(("_test.go", ".test.js", ".test.ts", ".spec.js", ".spec.ts"))
+            or base.startswith("test_")):
+        return "tests"
+    if (any(seg in ("doc", "docs", "rfcs", "examples", "migrations") for seg in parts[:-1])
+            or base.startswith(("changelog", "readme", "license", "contributing"))
+            or base.endswith(DOC_EXTS)):
+        return "docs"
+    if (base.startswith(("dockerfile", "docker-compose", "caddyfile", "haproxy"))
+            or any(seg in (".github", ".gitlab", "helm", "k8s", "kubernetes", "terraform", "deploy", "infra", "nginx", "envoy") for seg in parts[:-1])
+            or base.endswith((".tf", ".tfvars", ".conf", ".hcl"))):
+        return "infra"
+    return "src"
+
+
+def iter_files(root, excludes, self_dir):
+    gi_patterns = load_gitignore(root)
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = os.path.relpath(dirpath, root).replace("\\", "/")
+        if rel_dir == ".":
+            rel_dir = ""
+        kept_dirs = []
+        for d in dirnames:
+            if d in SKIP_DIRS or os.path.abspath(os.path.join(dirpath, d)) == self_dir:
+                continue
+            d_rel = f"{rel_dir}/{d}" if rel_dir else d
+            if is_gitignored(d_rel, d, True, gi_patterns):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fn in filenames:
+            if fn in SKIP_FILES:
+                continue
+            path = os.path.join(dirpath, fn)
+            rel = os.path.relpath(path, root)
+            rel_posix = rel.replace("\\", "/")
+            if is_gitignored(rel_posix, fn, False, gi_patterns):
+                continue
+            if any(fnmatch.fnmatch(rel, g) or fnmatch.fnmatch(fn, g) for g in excludes):
+                continue
+            try:
+                if os.path.getsize(path) > MAX_BYTES:
+                    continue
+            except OSError:
+                continue
+            yield path, rel, fn
+
+
+def scan(root, excludes):
+    self_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    # Dedupe by (rule, file): keep first hit and track occurrence count
+    deduped = {}
+    files_scanned = 0
+    for path, rel, fn in iter_files(root, excludes, self_dir):
+        try:
+            with open(path, "rb") as f:
+                head = f.read(2048)
+                if is_binary(head):
+                    continue
+                f.seek(0)
+                text = f.read().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        files_scanned += 1
+        path_type = classify_path(rel)
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if len(line) > 2000:
+                continue
+            line_is_pq = bool(PQ_LINE.search(line))
+            line_has_tls13 = bool(TLS13_LINE.search(line))
+            is_comment = bool(COMMENT_LINE.match(line))
+            for rid, cat, sev, rx, note, globs in COMPILED:
+                if globs and not any(fnmatch.fnmatch(fn, g) for g in globs):
+                    continue
+                if rx.search(line):
+                    cur_rid, cur_sev, cur_note = rid, sev, note
+                    if line_is_pq and cur_rid in PQ_SUPPRESS:
+                        if cur_rid == "tls-groups":
+                            cur_sev, cur_note, cur_rid = "INFO", "Post-quantum hybrid group configured: good.", "tls-groups-pq"
+                        else:
+                            continue
+                    if cur_rid == "tls-protocols" and line_has_tls13:
+                        continue
+
+                    # Confidence & downweighting for tests/docs/vendored/comments
+                    if path_type in ("tests", "docs", "vendored"):
+                        confidence = "low"
+                        if cur_rid not in ("pqc-present", "tls-groups-pq", "key-files"):
+                            cur_sev = "INFO"
+                    elif is_comment and cur_rid not in ("pqc-present", "tls-groups-pq"):
+                        confidence = "low"
+                        cur_sev = "INFO"
+                    elif cur_sev in ("HIGH", "MEDIUM"):
+                        confidence = "high"
+                    else:
+                        confidence = "medium"
+
+                    snippet = line.strip()
+                    if cur_rid == "key-files":
+                        snippet = snippet[:30] + " [content hidden]"
+
+                    key = (cur_rid, rel)
+                    if key not in deduped:
+                        deduped[key] = {
+                            "rule": cur_rid,
+                            "category": cat,
+                            "severity": cur_sev,
+                            "confidence": confidence,
+                            "path_type": path_type,
+                            "file": rel.replace("\\", "/"),
+                            "line": lineno,
+                            "lines": [lineno],
+                            "count": 1,
+                            "snippet": snippet[:140],
+                            "note": cur_note,
+                        }
+                    else:
+                        deduped[key]["count"] += 1
+                        if lineno not in deduped[key]["lines"]:
+                            deduped[key]["lines"].append(lineno)
+                        # Upgrade if a non-comment line is seen later in the same src/infra file
+                        if deduped[key]["confidence"] == "low" and confidence != "low":
+                            deduped[key]["confidence"] = confidence
+                            deduped[key]["severity"] = cur_sev
+                            deduped[key]["line"] = lineno
+                            deduped[key]["snippet"] = snippet[:140]
+    return list(deduped.values()), files_scanned
+
+
+def render_summary(findings, files_scanned):
+    """Compact summary grouped by rule and path type (<= 60 lines)."""
+    actionable = [f for f in findings if f["confidence"] != "low" and f["severity"] != "INFO"]
+    info_high = [f for f in findings if f["confidence"] != "low" and f["severity"] == "INFO"]
+    skipped = [f for f in findings if f["confidence"] == "low"]
+
+    sev_counts = defaultdict(int)
+    for f in findings:
+        sev_counts[f["severity"]] += 1
+
+    out = [
+        "# PQC readiness scan",
+        "",
+        f"Files scanned: {files_scanned}  |  Unique findings: {len(findings)}  |  "
+        + "  ".join(f"{s}: {sev_counts.get(s, 0)}" for s in SEV_ORDER),
+        "",
+    ]
+    if not actionable:
+        out.append("No high/medium-confidence vulnerable crypto patterns in src/infra.")
+        out.append("")
+
+    by_rule = defaultdict(list)
+    for f in actionable + info_high:
+        by_rule[f["rule"]].append(f)
+
+    rules_sorted = sorted(by_rule, key=lambda r: (SEV_ORDER[by_rule[r][0]["severity"]], r))
+    for rid in rules_sorted[:15]:
+        items = by_rule[rid]
+        first = items[0]
+        paths = defaultdict(int)
+        for it in items:
+            paths[it["path_type"]] += 1
+        pt_str = ", ".join(f"{k}:{v}" for k, v in sorted(paths.items()))
+        top = ", ".join(f"`{it['file']}:{it['line']}`" for it in items[:3])
+        extra = f" (+{len(items) - 3} more)" if len(items) > 3 else ""
+        out.append(f"- **[{first['severity']}] {rid}** ({pt_str}): {top}{extra}")
+
+    if len(rules_sorted) > 15:
+        out.append(f"- ... and {len(rules_sorted) - 15} more rules (use `--full` or `--json`)")
+
+    if skipped:
+        skip_paths = defaultdict(int)
+        for f in skipped:
+            skip_paths[f["path_type"]] += 1
+        sp_str = ", ".join(f"{k}:{v}" for k, v in sorted(skip_paths.items()))
+        out += ["", f"Downweighted (low confidence — {sp_str}): {len(skipped)} hit(s). Use `--full` or `--json` for details."]
+
+    out += ["", "_Heuristic scan: review each hit in context before acting._"]
+    return "\n".join(out)
+
+
+def render_markdown(findings, files_scanned, max_per_rule):
+    by_rule = defaultdict(list)
+    for f in findings:
+        by_rule[f["rule"]].append(f)
+    sev_counts = defaultdict(int)
+    for f in findings:
+        sev_counts[f["severity"]] += 1
+
+    out = ["# PQC readiness scan", "",
+           f"Files scanned: {files_scanned}  |  Findings: {len(findings)}  |  "
+           + "  ".join(f"{s}: {sev_counts.get(s, 0)}" for s in SEV_ORDER), ""]
+    if sev_counts.get("HIGH", 0) == 0 and sev_counts.get("MEDIUM", 0) == 0:
+        out += ["No quantum-vulnerable crypto patterns found by the scanner. "
+                "That does not prove there are none (dynamic config, other languages, "
+                "infrastructure outside the repo).", ""]
+
+    rules_sorted = sorted(by_rule, key=lambda r: (SEV_ORDER[by_rule[r][0]["severity"]], r))
+    for rid in rules_sorted:
+        items = by_rule[rid]
+        first = items[0]
+        out.append(f"## [{first['severity']}] {rid} ({first['category']}): {len(items)} file(s)")
+        out.append(f"_{first['note']}_")
+        out.append("")
+        for it in items[:max_per_rule]:
+            lines_list = it.get("lines") or [it["line"]]
+            loc = f"{it['file']}:{','.join(str(x) for x in lines_list)}"
+            cnt = f" (x{it['count']})" if it.get("count", 1) > 1 else ""
+            out.append(f"- `{loc}` [{it['confidence']}/{it['path_type']}]{cnt}: `{it['snippet']}`")
+        if len(items) > max_per_rule:
+            out.append(f"- ... and {len(items) - max_per_rule} more (use --json for all)")
+        out.append("")
+    out.append("_Heuristic scan: review each hit in context before acting._")
+    return "\n".join(out)
+
+
+def main():
+    for stream in (sys.stdout, sys.stderr):
+        try:  # Windows consoles default to a legacy codepage
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("repo", help="path to repository root")
+    ap.add_argument("--json", action="store_true", help="output JSON instead of markdown")
+    ap.add_argument("--full", action="store_true", help="show full per-rule file list in markdown")
+    ap.add_argument("--max-per-rule", type=int, default=8, help="hits shown per rule in --full markdown")
+    ap.add_argument("--exclude", action="append", default=[], help="glob to skip (repeatable)")
+    ap.add_argument("--fail-on", choices=["HIGH", "MEDIUM", "LOW"],
+                    help="exit 1 if any finding at or above this severity (for CI)")
+    args = ap.parse_args()
+
+    root = os.path.abspath(args.repo)
+    if not os.path.isdir(root):
+        print(f"error: {root} is not a directory", file=sys.stderr)
+        return 2
+
+    findings, n = scan(root, args.exclude)
+    findings.sort(key=lambda f: (SEV_ORDER[f["severity"]], f["rule"], f["file"], f["line"]))
+
+    if args.json:
+        print(json.dumps({"files_scanned": n, "findings": findings}, indent=2))
+    elif args.full:
+        print(render_markdown(findings, n, args.max_per_rule))
+    else:
+        print(render_summary(findings, n))
+
+    if args.fail_on:
+        limit = SEV_ORDER[args.fail_on]
+        if any(SEV_ORDER[f["severity"]] <= limit for f in findings):
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

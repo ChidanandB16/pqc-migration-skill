@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Install manual-only pqc-migration slash commands/skills for coding agents.
+
+Stdlib only, Python 3.8+. Never overwrites existing files unless --force is passed.
+
+Usage:
+    python install_commands.py --agent claude --dest /path/to/project
+    python install_commands.py --agent all --global --dry-run
+"""
+import argparse
+import os
+import shutil
+import sys
+
+SKILL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+COMMANDS_DIR = os.path.join(SKILL_ROOT, "commands")
+
+AGENT_SPECS = {
+    "claude": {
+        "src": os.path.join(COMMANDS_DIR, "claude"),
+        "project_rel": os.path.join(".claude", "commands"),
+        "global_rel": os.path.join(".claude", "commands"),
+    },
+    "codex": {
+        "mode": "skill",
+        "project_rel": os.path.join(".codex", "skills", "pqc-migration"),
+        "global_rel": os.path.join(".codex", "skills", "pqc-migration"),
+    },
+    "gemini": {
+        "src": os.path.join(COMMANDS_DIR, "gemini", "pqc"),
+        "project_rel": os.path.join(".gemini", "commands", "pqc"),
+        "global_rel": os.path.join(".gemini", "commands", "pqc"),
+    },
+    "antigravity": {
+        "src": os.path.join(COMMANDS_DIR, "antigravity"),
+        "project_rel": os.path.join(".agent", "workflows"),
+        "global_rel": os.path.join(".gemini", "config", "global_workflows"),
+    },
+    "cursor": {
+        "src": os.path.join(COMMANDS_DIR, "cursor"),
+        "project_rel": os.path.join(".cursor", "commands"),
+        "global_rel": os.path.join(".cursor", "commands"),
+    },
+    "copilot": {
+        "src": os.path.join(COMMANDS_DIR, "copilot"),
+        "project_rel": os.path.join(".github", "prompts"),
+        "global_rel": None,
+    },
+    "windsurf": {
+        "src": os.path.join(COMMANDS_DIR, "windsurf"),
+        "project_rel": os.path.join(".windsurf", "workflows"),
+        "global_rel": os.path.join(".codeium", "windsurf", "global_workflows"),
+    },
+    "cline": {
+        "src": os.path.join(COMMANDS_DIR, "cline"),
+        "project_rel": os.path.join(".clinerules", "workflows"),
+        "global_rel": os.path.join("Documents", "Cline", "Workflows"),
+    },
+    "roo": {
+        "src": os.path.join(COMMANDS_DIR, "roo"),
+        "project_rel": os.path.join(".roo", "commands"),
+        "global_rel": os.path.join(".roo", "commands"),
+    },
+    "opencode": {
+        "src": os.path.join(COMMANDS_DIR, "opencode"),
+        "project_rel": os.path.join(".opencode", "commands"),
+        "global_rel": os.path.join(".config", "opencode", "commands"),
+    },
+}
+
+
+def copy_file(src_file, dst_file, dry_run, force):
+    exists = os.path.exists(dst_file)
+    if exists and not force:
+        print(f"SKIP {dst_file} (exists; use --force to overwrite)")
+        return
+    action = "OVERWRITE" if exists else "COPY"
+    if dry_run:
+        print(f"[dry-run] {action} {src_file} -> {dst_file}")
+    else:
+        os.makedirs(os.path.dirname(dst_file), exist_ok=True)
+        shutil.copy2(src_file, dst_file)
+        print(f"{action} {dst_file}")
+
+
+def install_for_agent(agent, dest_root, use_global, dry_run, force):
+    spec = AGENT_SPECS[agent]
+    rel = spec["global_rel"] if use_global else spec["project_rel"]
+    if rel is None:
+        print(f"SKIP {agent}: global install path is IDE-profile managed (use project --dest)")
+        return 0
+    base = os.path.expanduser("~") if use_global else os.path.abspath(dest_root)
+    target_dir = os.path.join(base, rel)
+
+    if spec.get("mode") == "skill":
+        for sub in ("SKILL.md", os.path.join("agents", "openai.yaml")):
+            copy_file(os.path.join(SKILL_ROOT, sub), os.path.join(target_dir, sub), dry_run, force)
+        for folder in ("references", "scripts"):
+            src_sub = os.path.join(SKILL_ROOT, folder)
+            for fn in sorted(os.listdir(src_sub)):
+                sf = os.path.join(src_sub, fn)
+                if os.path.isfile(sf) and not fn.endswith(".pyc"):
+                    copy_file(sf, os.path.join(target_dir, folder, fn), dry_run, force)
+        return 0
+
+    src_dir = spec["src"]
+    if not os.path.isdir(src_dir):
+        print(f"error: missing source commands dir {src_dir}", file=sys.stderr)
+        return 2
+    for fn in sorted(os.listdir(src_dir)):
+        sf = os.path.join(src_dir, fn)
+        if os.path.isfile(sf):
+            copy_file(sf, os.path.join(target_dir, fn), dry_run, force)
+    return 0
+
+
+def main():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+    choices = sorted(AGENT_SPECS.keys()) + ["all"]
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--agent", required=True, choices=choices, help="target coding agent")
+    ap.add_argument("--dest", default=".", help="project root directory (ignored with --global)")
+    ap.add_argument("--global", dest="use_global", action="store_true",
+                    help="install into user home directory instead of project")
+    ap.add_argument("--dry-run", action="store_true", help="print actions without writing files")
+    ap.add_argument("--force", action="store_true", help="overwrite existing command files")
+    args = ap.parse_args()
+
+    agents = sorted(AGENT_SPECS.keys()) if args.agent == "all" else [args.agent]
+    rc = 0
+    for ag in agents:
+        res = install_for_agent(ag, args.dest, args.use_global, args.dry_run, args.force)
+        if res != 0:
+            rc = res
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
