@@ -80,23 +80,25 @@ support notes, and pitfalls. Use it to give exact config lines or code changes f
 actual stack, not generic advice.
 
 ### 4. Deliver the plan
-Keep the default report minimal, modular, and under ~25 lines (fits on one screen) in
+Keep the default report minimal, modular, and around ~25 lines (fits on one screen) in
 plain words. Use these 7 fixed blocks in order (skip a block only if empty):
 
 1. `VERDICT:` one sentence (e.g. "2 urgent fixes, 1 to plan, 2 to keep flexible.").
-2. `DO NOW` (max 5 lines): `- <where> -> <exact change> -> <why in under 10 words>`
-3. `PLAN LATER`: one line each (`- <where> -> <what> -> <why>`).
+2. `DO NOW` (max 5 lines): `- <file:line> | <current algo/state> -> <replacement + min version/config> | <one-phrase action>`
+3. `PLAN LATER`: one line each (`- <file:line> | <current> -> <replacement> | <when/why>`).
 4. `KEEP FLEXIBLE`: one line each (things to make swappable, not change yet).
 5. `SKIPPED:` one line count and reason (e.g. "41 harmless hits (tests, docs, symmetric crypto).").
 6. `VERIFY`: 1–3 exact commands the user can run to confirm the fix.
 7. `NOT CHECKED:` one line on what the scan could not see (CDN, cloud keys, third-party services).
 
 Rules for this format:
-- No `file:line` tables, long prose, or reasoning in the default report. If a term is
-  needed (e.g. "harvest now, decrypt later"), explain it once in a few words.
+- Keep long snippets, multi-line diffs, and full server config blocks behind `expand`
+  (put the exact target `file:line`, algorithm/version, and one-phrase action inline).
+  If a term is needed (e.g. "harvest now, decrypt later"), explain it once in a few words.
 - End with: `Say "expand DO NOW" (or any block) for details, exact diffs, or file locations.`
-- When the user asks to expand a block, show **only** that block in detail: exact
-  config/code diffs, `file:line`, version requirements, and the reason.
+- When the user asks to expand a block, show **only** that block in detail from what you
+  already read (without re-scanning the repo): exact config/code diffs, `file:line`,
+  version requirements, and the reason.
 - If the user asked for changes in the code, make minimal diffs and re-run `scan_repo.py`.
 
 ## Rules

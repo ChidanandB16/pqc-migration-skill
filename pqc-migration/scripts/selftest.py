@@ -269,14 +269,14 @@ def main():
         "VERDICT: 1 urgent fix, 1 to plan, 1 to keep flexible.",
         "",
         "DO NOW",
-        "- nginx.conf -> add ssl_ecdh_curve X25519MLKEM768:X25519 -> stops recorded traffic decryption",
-        "- Dockerfile -> use OpenSSL 3.5+ base image -> required for hybrid key exchange",
+        "- nginx.conf:12 | ECDHE (X25519) -> ssl_ecdh_curve X25519MLKEM768:X25519 (OpenSSL 3.5+) | stop recorded traffic decryption",
+        "- Dockerfile:1 | node:18 -> node:22.20-alpine (OpenSSL 3.5+) | enable hybrid PQ TLS",
         "",
         "PLAN LATER",
-        "- release script -> move to ML-DSA-65 -> once signing tools support it",
+        "- release.sh:8 | cosign ECDSA -> ML-DSA-65 | once signing tools support it",
         "",
         "KEEP FLEXIBLE",
-        "- src/token.service.js -> read JWT alg from config -> makes future swap easy",
+        "- src/token.service.js:25 | HS256 -> read JWT alg from config | make future swap easy",
         "",
         "SKIPPED: 12 harmless hits (tests, docs, password hashing).",
         "",
@@ -291,8 +291,9 @@ def main():
     positions = [sample_report.index(b) for b in blocks]
     do_now_section = sample_report.split("DO NOW\n", 1)[1].split("\n\nPLAN LATER", 1)[0]
     do_now_items = [ln for ln in do_now_section.splitlines() if ln.startswith("- ")]
-    report_ok = (positions == sorted(positions) and len(do_now_items) <= 5 and len(rep_lines) <= 40)
-    check("7-block fixture report has blocks in order, <=5 DO NOW, <=40 lines", report_ok)
+    pipe_ok = all(ln.count("|") == 2 and "->" in ln for ln in do_now_items)
+    report_ok = (positions == sorted(positions) and len(do_now_items) <= 5 and pipe_ok and len(rep_lines) <= 40)
+    check("7-block fixture report has blocks in order, <=5 DO NOW (pipe format), <=40 lines", report_ok)
 
     print()
     if failures:
