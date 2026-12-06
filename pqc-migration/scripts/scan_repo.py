@@ -289,8 +289,8 @@ def scan(root, excludes, pqcignore_rules=None, pqcignore_hits=None):
         for lineno, line in enumerate(text.splitlines(), 1):
             if len(line) > MAX_LINE_LEN:
                 continue
-            line_is_pq = bool(PQ_LINE.search(line))
             line_code = INLINE_COMMENT.sub("", line)
+            line_is_pq = bool(PQ_LINE.search(line_code))
             line_has_tls13 = bool(TLS13_LINE.search(line_code))
             is_comment = bool(COMMENT_LINE.match(line))
             for rid, cat, sev, rx, note, globs in COMPILED:
