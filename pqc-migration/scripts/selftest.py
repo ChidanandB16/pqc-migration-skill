@@ -162,6 +162,14 @@ def main():
     elapsed_ms = (_time.perf_counter() - t0) * 1000.0
     check("crypto-libs regex finishes 2000-char adversarial line under 50 ms", elapsed_ms < 50.0, f"{elapsed_ms:.2f} ms")
 
+    # ---- Issue #2: inline comment mentioning TLSv1.3 must not suppress tls-protocols ----
+    with tempfile.TemporaryDirectory() as td2:
+        with open(os.path.join(td2, "nginx.conf"), "w", encoding="utf-8") as f:
+            f.write("ssl_protocols TLSv1.2; # TODO: upgrade to TLSv1.3\n")
+        f2, _ = scan_repo.scan(td2, [])
+        check("inline comment mentioning TLSv1.3 does not suppress tls-protocols",
+              any(x["rule"] == "tls-protocols" for x in f2), str(f2))
+
     new = check_tls.parse_handshake(SAMPLE_NEW)
     check("TLS parser: OpenSSL 3.5 format", new.get("group") == "X25519MLKEM768" and new.get("protocol") == "TLSv1.3")
     old = check_tls.parse_handshake(SAMPLE_OLD)
