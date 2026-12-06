@@ -88,7 +88,7 @@ RULES = [
 
     # ---- Key / cert material ----
     ("key-files", "key-material", "INFO",
-     r"(-----BEGIN RSA PRIVATE KEY-----|-----BEGIN EC PRIVATE KEY-----|-----BEGIN CERTIFICATE-----|ssh-rsa AAAA|ecdsa-sha2-nistp\d+ AAAA)",
+     r"(-----BEGIN (?:RSA |EC |ENCRYPTED |OPENSSH )?PRIVATE KEY-----|-----BEGIN CERTIFICATE-----|ssh-rsa AAAA|ecdsa-sha2-nistp\d+ AAAA|ssh-ed25519 AAAA)",
      "Key or certificate file in repo. Check algorithm with `openssl x509 -noout -text`. Private keys should not be committed.", None),
 
     # ---- Libraries ----
