@@ -1,5 +1,6 @@
 # Unreleased
 
+- The command installer now reports a clear error when `--dest` points to an existing file.
 - TLS checker: explain the bracket requirement for bare IPv6 targets before parsing the port; bracketed IPv6 targets remain supported.
 - TLS checker: report connection/DNS failures, timeouts and other inconclusive handshakes as `ERROR` on both local OpenSSL version paths; retain `NO_TLS13` for explicit protocol-version rejections.
 
@@ -15,9 +16,9 @@
 
 ## Release Assets
 - **Claude Code / CLI agents** (`pqc-migration.skill`, `42` files, includes `commands/`, `agents/openai.yaml`, `references/agent-setup.md`, and `references/lang/*.md`):
-  - SHA-256: `0a9a19edc93d58560621acb40b17b4900ede6b60e1221f54172dc39657383493`
+  - SHA-256: `c05ec8aba812ec78a1f6cd7d351864c43d2cdbe1049721a3aa4571666af48ee6`
 - **Claude.ai web/desktop upload** (`pqc-migration-claude-ai.skill`, `12` files, frontmatter limited to `name`, `description`, `compatibility`, includes `references/lang/*.md`):
-  - SHA-256: `72af76e259215b3f4c1f1de763ae7e11d3c25a514039f3c5baad0f209e85b6a4`
+  - SHA-256: `87f8bda599aa856a642c0f50f24845663727d3f6c2508131dd24c8cf6e079ed6`
 
 ## Contributors
 - `@sujalmallick`

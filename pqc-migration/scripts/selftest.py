@@ -400,6 +400,17 @@ def main():
 
     inst_script = os.path.join(HERE, "install_commands.py")
     with tempfile.TemporaryDirectory() as tmpdest:
+        dest_file = os.path.join(tmpdest, "project.txt")
+        with open(dest_file, "w", encoding="utf-8") as f:
+            f.write("existing file")
+        invalid = subprocess.run(  # allowlist: selftest harness runs local CLI scripts and loopback fixtures
+            [sys.executable, inst_script, "--agent", "claude", "--dest", dest_file],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        check("installer rejects a file as the project directory",
+              invalid.returncode == 2 and invalid.stderr.strip() == f"error: {dest_file} is not a directory",
+              invalid.stdout + invalid.stderr)
+
         res = subprocess.run(  # allowlist: selftest harness runs local CLI scripts and loopback fixtures
             [sys.executable, inst_script, "--agent", "all", "--dest", tmpdest, "--dry-run"],
             capture_output=True, text=True,
