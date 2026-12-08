@@ -1,3 +1,7 @@
+# Unreleased
+
+- TLS checker: explain the bracket requirement for bare IPv6 targets before parsing the port; bracketed IPv6 targets remain supported.
+
 # pqc-migration v0.1.0-beta.1 (Pre-release)
 
 **Ships as beta.** Under the 5-point stability rule against rules-only `C` (`n=3` on `pomerium` @ `f0dd3f22` and `traefik-helm` @ `49257540`), `V1new-chat` (the default summary users see in chat) scored **`25/33` (`75.8%`, both Eval 1 and Eval 2) vs `C` `27/33` (`81.8%`, both evaluators)** on in-scope recall (**`-6.0` percentage points**; All-GT `38/48` [`79.2%`] Eval 1 and `40/48` [`83.3%`] Eval 2 vs `C` `42/48` [`87.5%`]). `V1new-file` (`pqc-report-full.md`) scored **`26–27/33`** (`78.8–81.8%`) in-scope and **`40–42/48`** (`83.3–87.5%`) All-GT. Because `V1new-chat` trails `C` by more than 5 points, it does not qualify as stable.

@@ -77,6 +77,8 @@ python pqc-migration/scripts/scan_repo.py /path/to/repo --json
 python pqc-migration/scripts/check_tls.py https://example.com:443
 ```
 
+IPv6 targets must be bracketed, for example `[::1]` or `https://[::1]:443`. Bare IPv6 targets return a usage error with a bracketing hint.
+
 ---
 
 ## Agent Support: Docs-Verified, Not Live-Tested
