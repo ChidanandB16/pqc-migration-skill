@@ -384,13 +384,13 @@ def main():
             expand_ok = False
     check("expand commands list all 7 report blocks consistently", expand_ok, f"files={len(expand_files)}")
 
-    skill_md_txt = open(os.path.join(skill_dir, "SKILL.md"), encoding="utf-8").read()
     openai_yaml_txt = open(os.path.join(skill_dir, "agents", "openai.yaml"), encoding="utf-8").read()
+    claude_cmd_txt = open(os.path.join(skill_dir, "commands", "claude", "pqc-scan.md"), encoding="utf-8").read()
     manual_ok = (
-        "disable-model-invocation: true" in skill_md_txt
-        and "allow_implicit_invocation: false" in openai_yaml_txt
+        "allow_implicit_invocation: false" in openai_yaml_txt
+        and "argument-hint:" in claude_cmd_txt
     )
-    check("skill-folder variants enforce manual-only invocation", manual_ok)
+    check("agent-specific manual/hint options remain in openai.yaml and Claude commands", manual_ok)
 
     inst_script = os.path.join(HERE, "install_commands.py")
     with tempfile.TemporaryDirectory() as tmpdest:
@@ -478,7 +478,37 @@ def main():
     has_report_file = ("pqc-report-full.md" in skill_text and "findings in pqc-report-full.md" in skill_text)
     check("SKILL.md specifies pqc-report-full.md and summary line", has_report_file)
     check("SKILL.md forbids guessing unverified version support",
-          "Don't guess version support" in skill_text and "(verify)" in skill_text)
+          "Don't guess version support" in skill_text and "(verify)" in skill_text and "6 months" in skill_text)
+    check("SKILL.md has safety rules, Gotchas, --help note, and DO NOW grouping",
+          "Never edit project files unless asked" in skill_text
+          and "single allowed" in skill_text
+          and "outside the repo" in skill_text
+          and ".gitignore" in skill_text
+          and "Never probe a host the user did not name" in skill_text
+          and "## Gotchas" in skill_text
+          and "--help" in skill_text
+          and "group related files on one line instead of dropping urgent categories" in skill_text)
+
+    import re as _re_fm
+    fm_block = skill_text.split("---\n", 2)[1] if "---\n" in skill_text else skill_text.split("---\r\n", 2)[1]
+    fm_map = {}
+    for ln in fm_block.splitlines():
+        if ":" in ln and not ln.startswith(" "):
+            k, v = ln.split(":", 1)
+            fm_map[k.strip()] = v.strip()
+    allowed_spec_keys = {"name", "description", "license", "compatibility", "metadata", "allowed-tools"}
+    fm_name = fm_map.get("name", "")
+    fm_desc = fm_map.get("description", "")
+    spec_ok = (
+        set(fm_map.keys()) <= allowed_spec_keys
+        and fm_name == "pqc-migration"
+        and bool(_re_fm.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", fm_name))
+        and 1 <= len(fm_desc) <= 1024
+        and "<" not in fm_desc and ">" not in fm_desc
+        and "disable-model-invocation" not in fm_map
+        and "argument-hint" not in fm_map
+    )
+    check("SKILL.md frontmatter passes Agent Skills spec validation", spec_ok, str(fm_map.keys()))
 
     claude_ai_pkg = os.path.join(os.path.dirname(skill_root), "pqc-migration-claude-ai.skill")
     allowed_ai_keys = {"name", "description", "license", "allowed-tools", "metadata", "compatibility"}
@@ -585,6 +615,10 @@ def main():
     with tempfile.TemporaryDirectory() as fix_dir:
         with open(os.path.join(fix_dir, "tls_cap.go"), "w", encoding="utf-8") as f:
             f.write('package p\nvar c = &tls.Config{MaxVersion: tls.VersionTLS12}\n')
+        with open(os.path.join(fix_dir, "tls_crd_schema.yaml"), "w", encoding="utf-8") as f:
+            f.write("description: MaxVersion defines the maximum TLS version that Traefik will accept.\n")
+        with open(os.path.join(fix_dir, "tls_default_const.go"), "w", encoding="utf-8") as f:
+            f.write("package p\nfunc f(c *tls.Config) { c.MaxVersion = DefaultTLSOptions.MaxVersion }\n")
         with open(os.path.join(fix_dir, "kex.cs"), "w", encoding="utf-8") as f:
             f.write("using System.Security.Cryptography;\nvar e = ECDiffieHellman.Create();\n")
         for idx in range(10):
@@ -596,8 +630,11 @@ def main():
         p_fix = subprocess.run([sys.executable, scan_script, fix_dir, "--json"], capture_output=True, text=True)  # allowlist: selftest harness runs local CLI scripts and loopback fixtures
         d_fix = json.loads(p_fix.stdout) if p_fix.returncode == 0 else {}
         by_file_rule = {(x["file"], x["rule"]): x["severity"] for x in d_fix.get("findings", [])}
-        check("Issue #35: Go MaxVersion TLS 1.2 hits tls-protocols (HIGH)",
-              by_file_rule.get(("tls_cap.go", "tls-protocols")) == "HIGH", str(by_file_rule))
+        check("Issue #35: Go MaxVersion TLS 1.2 hits tls-protocols (HIGH) and ignores schema/default const",
+              by_file_rule.get(("tls_cap.go", "tls-protocols")) == "HIGH"
+              and ("tls_crd_schema.yaml", "tls-protocols") not in by_file_rule
+              and ("tls_default_const.go", "tls-protocols") not in by_file_rule,
+              str(by_file_rule))
         check("Issue #36: .NET ECDiffieHellman hits kex-ecdh (HIGH), not ecc-keygen",
               by_file_rule.get(("kex.cs", "kex-ecdh")) == "HIGH" and ("kex.cs", "ecc-keygen") not in by_file_rule,
               str(by_file_rule))

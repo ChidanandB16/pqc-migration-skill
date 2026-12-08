@@ -45,5 +45,29 @@ jobs:
           openssl version || true
           echo "Note: Live OpenSSL 3.5+ PQ handshake tests in selftest.py are skipped when OpenSSL < 3.5."
 
+      - name: Build Claude.ai package for selftest (#41)
+        run: |
+          python -c '
+          import os, re, zipfile
+          root = "pqc-migration"
+          skip_prefixes = ("commands/", "agents/")
+          skip_files = {"references/agent-setup.md"}
+          with zipfile.ZipFile("pqc-migration-claude-ai.skill", "w", zipfile.ZIP_DEFLATED) as zf:
+              for dp, dns, fns in os.walk(root):
+                  dns[:] = sorted(d for d in dns if d != "__pycache__")
+                  for fn in sorted(fns):
+                      if fn.endswith(".pyc"): continue
+                      full = os.path.join(dp, fn)
+                      rel = os.path.relpath(full, root).replace("\\", "/")
+                      if rel.startswith(skip_prefixes) or rel in skip_files: continue
+                      if rel == "SKILL.md":
+                          txt = open(full, encoding="utf-8").read()
+                          txt = txt.replace("Setup help for other agents is in\nreferences/agent-setup.md.\n", "")
+                          txt = re.sub(r"\n?Setup help for other agents is in\s+`?references/agent-setup\.md`?\.?", "", txt)
+                          zf.writestr("pqc-migration/SKILL.md", txt)
+                      else:
+                          zf.write(full, f"pqc-migration/{rel}")
+          '
+
       - name: Run selftest.py
         run: python pqc-migration/scripts/selftest.py
