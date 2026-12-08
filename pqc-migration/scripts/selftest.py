@@ -45,6 +45,8 @@ CASES = [
     ("infra/lb.tf", 'ssl_policy = "ELBSecurityPolicy-2016-08"\n', {"tls-policy"}, set()),
     ("infra/Dockerfile", 'FROM python:3.11.6-slim\n', {"old-runtime"}, set()),
     ("infra/Dockerfile.ok", 'FROM node:24-alpine\n', set(), {"old-runtime"}),
+    ("infra/Dockerfile.go", 'FROM golang:1.23-alpine\n', {"old-runtime"}, set()),
+    ("infra/Dockerfile.go24", 'FROM golang:1.24-alpine\n', set(), {"old-runtime"}),
     ("k8s/ingress.yaml", '  nginx.ingress.kubernetes.io/ssl-protocols: "TLSv1.2"\n', {"tls-protocols"}, set()),
     ("infra/Caddyfile", 'protocols tls1.2\n', {"tls-protocols"}, set()),
     ("infra/haproxy.cfg", 'ssl-default-bind-options ssl-min-ver TLSv1.2\ncurves X25519:P-256\n',
