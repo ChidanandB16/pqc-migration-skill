@@ -415,6 +415,18 @@ def main():
         )
         check("install_commands.py never installs skill folder into .gemini/skills", no_gemini_skill, g_res.stdout)
 
+        # ---- Issue #11: command-only installs remind about pqc-migration/ skill folder ----
+        cmd_only_note_ok = (
+            "pqc-migration/" in g_res.stdout
+            and "SKILL.md" in g_res.stdout
+            and "command-only" not in codex_res.stdout
+        )
+        check("install_commands.py reminds non-skill-mode agents about pqc-migration/ prerequisite", cmd_only_note_ok, g_res.stdout)
+
+        agent_setup_txt = open(os.path.join(skill_dir, "references", "agent-setup.md"), encoding="utf-8").read()
+        check("agent-setup.md documents command-only pqc-migration/ skill-folder prerequisite",
+              "command-only" in agent_setup_txt and "pqc-migration/" in agent_setup_txt)
+
     # ---- Item 2: 7-block minimal report format check ----
     sample_report = "\n".join([
         "VERDICT: 1 urgent fix, 1 to plan, 1 to keep flexible.",

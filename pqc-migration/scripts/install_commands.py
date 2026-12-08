@@ -138,10 +138,19 @@ def main():
 
     agents = sorted(AGENT_SPECS.keys()) if args.agent == "all" else [args.agent]
     rc = 0
+    installed_cmd_only = False
     for ag in agents:
         res = install_for_agent(ag, args.dest, args.use_global, args.dry_run, args.force)
         if res != 0:
             rc = res
+        elif AGENT_SPECS[ag].get("mode") != "skill":
+            rel = AGENT_SPECS[ag]["global_rel"] if args.use_global else AGENT_SPECS[ag]["project_rel"]
+            if rel is not None:
+                installed_cmd_only = True
+    if installed_cmd_only:
+        print("Note: command-only installs require the 'pqc-migration/' skill folder "
+              "(SKILL.md, scripts/, references/) in your project or global skills directory "
+              "(see references/agent-setup.md).")
     return rc
 
 
