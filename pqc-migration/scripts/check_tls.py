@@ -84,7 +84,8 @@ def parse_cert(pem):
 
 
 def handshake(host, port, groups=None):
-    cmd = ["openssl", "s_client", "-connect", f"{host}:{port}", "-servername", host,
+    connect_host = f"[{host}]" if ":" in host else host
+    cmd = ["openssl", "s_client", "-connect", f"{connect_host}:{port}", "-servername", host,
            "-tls1_3", "-showcerts"]
     if groups:
         cmd += ["-groups", groups]

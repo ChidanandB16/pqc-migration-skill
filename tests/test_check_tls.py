@@ -71,6 +71,18 @@ class TestCheckTLS(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_tls.parse_target(bad)
 
+    def test_handshake_connect_target_brackets_ipv6(self):
+        def connect_arg(host):
+            with mock.patch.object(check_tls, "run", return_value=(0, "")) as run:
+                check_tls.handshake(host, 443)
+            cmd = run.call_args[0][0]
+            return cmd[cmd.index("-connect") + 1]
+
+        self.assertEqual(connect_arg("::1"), "[::1]:443")
+        self.assertEqual(connect_arg("2001:db8::1"), "[2001:db8::1]:443")
+        self.assertEqual(connect_arg("127.0.0.1"), "127.0.0.1:443")
+        self.assertEqual(connect_arg("example.com"), "example.com:443")
+
     def test_live_tls_optional(self):
         if os.environ.get("PQC_LIVE") != "1":
             self.skipTest("Set PQC_LIVE=1 with OpenSSL 3.5+ on PATH to run live TLS tests")
