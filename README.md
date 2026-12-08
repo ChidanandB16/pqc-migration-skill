@@ -79,6 +79,8 @@ python pqc-migration/scripts/check_tls.py https://example.com:443
 
 IPv6 targets must be bracketed, for example `[::1]` or `https://[::1]:443`. Bare IPv6 targets return a usage error with a bracketing hint.
 
+TLS connection/DNS errors, timeouts and other inconclusive probes report `ERROR`; retry after checking the endpoint and network. `NO_TLS13` requires an explicit OpenSSL protocol-version rejection from the default TLS 1.3 probe. Both outcomes retain a nonzero CLI exit status.
+
 ---
 
 ## Agent Support: Docs-Verified, Not Live-Tested

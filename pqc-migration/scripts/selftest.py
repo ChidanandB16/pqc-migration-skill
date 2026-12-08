@@ -7,11 +7,14 @@ Builds a throwaway fixture repo, checks that known RSA/ECC patterns ARE found, t
 already-migrated or harmless patterns are NOT flagged, and that the TLS output parser
 handles both old and new OpenSSL formats. Exits 0 if everything passes.
 """
+import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -253,6 +256,63 @@ def main():
     finally:
         os.environ["PATH"] = old_path
 
+    # ---- Issue #37: process/transport errors do not prove TLS 1.3 rejection ----
+    version_alert = ("00D342F001000000:error:0A00042E:SSL routines:ssl3_read_bytes:"
+                     "tlsv1 alert protocol version:ssl/record/rec_layer_s3.c:921:SSL alert number 70\n")
+    probe_failures = [
+        ("timeout", 124, "timeout", "ERROR"),
+        ("connection refused", 1, "BIO_connect:Connection refused\nconnect:errno=111\n", "ERROR"),
+        ("Windows connection refused", 1, "connect:errno=10061\n", "ERROR"),
+        ("DNS failure", 1, "BIO_lookup_ex:system lib:Name or service not known\n", "ERROR"),
+        ("connection reset", 1, "write:errno=104\n", "ERROR"),
+        ("unexpected EOF", 1, "error:0A000126:SSL routines:ssl3_read_n:unexpected eof while reading\n", "ERROR"),
+        ("unknown failure", 1, "handshake failed", "ERROR"),
+        ("empty output", 0, "", "ERROR"),
+        ("missing executable", 127, "openssl not found", "ERROR"),
+        ("peer text is not a diagnostic", 1, "subject=CN=unsupported protocol\n", "ERROR"),
+        ("protocol alert", 1, version_alert, "NO_TLS13"),
+        ("unsupported protocol", 1,
+         "1234:error:ABCD:SSL routines:ssl_choose_client_version:unsupported protocol:file.c:1:\n", "NO_TLS13"),
+        ("timeout takes precedence", 124, version_alert, "ERROR"),
+    ]
+
+    def mocked_tls_check(version, responses):
+        with mock.patch.object(check_tls.shutil, "which", return_value="openssl"):
+            with mock.patch.object(check_tls, "openssl_version", return_value=(version, "OpenSSL test")):
+                with mock.patch.object(check_tls, "handshake", side_effect=responses) as probe:
+                    result = check_tls.check("example.invalid", 443)
+                    check("TLS mocked probe count", probe.call_count == len(responses))
+                    return result
+
+    for version in ((3, 5, 0), (3, 0, 0)):
+        for label, rc, output, expected in probe_failures:
+            responses = [(1, "PQ group handshake rejected")] if version >= (3, 5, 0) else []
+            result = mocked_tls_check(version, responses + [(rc, output)])
+            check(f"TLS failure ({version}, {label})", result["verdict"] == expected, str(result))
+
+    for label, version, responses, expected in [
+        ("PQ success", (3, 5, 0), [(0, SAMPLE_NEW)], "PQ_KEY_EXCHANGE_OK"),
+        ("classical fallback", (3, 5, 0), [(1, "PQ group rejected"), (0, SAMPLE_OLD)], "CLASSICAL_ONLY"),
+        ("older client success", (3, 0, 0), [(0, SAMPLE_OLD)], "UNTESTABLE_LOCALLY"),
+        ("negotiated despite nonzero status", (3, 0, 0), [(1, SAMPLE_OLD)], "UNTESTABLE_LOCALLY"),
+    ]:
+        result = mocked_tls_check(version, responses)
+        check("TLS success control: " + label, result["verdict"] == expected, str(result))
+
+    if check_tls.shutil.which("openssl"):
+        # Reserve a port without listening, avoiding a race with another listener.
+        with socket.socket() as closed_port:
+            closed_port.bind(("127.0.0.1", 0))
+            port = closed_port.getsockname()[1]
+            proc = subprocess.run(
+                [sys.executable, os.path.join(HERE, "check_tls.py"), f"127.0.0.1:{port}", "--json"],
+                capture_output=True, text=True, timeout=45)
+            result = json.loads(proc.stdout)
+            check("TLS CLI: non-listening loopback port is ERROR",
+                  proc.returncode == 1 and result["verdict"] == "ERROR", str(result))
+    else:
+        print("SKIP TLS CLI closed-port check (OpenSSL not installed)")
+
     # ---- Task 2: live OpenSSL 3.5+ s_server handshake tests (skip if < 3.5) ----
     ver, ver_str = check_tls.openssl_version()
     if ver is not None and ver >= (3, 5, 0):
@@ -415,7 +475,6 @@ def main():
         print("SKIP Claude.ai package frontmatter check (pqc-migration-claude-ai.skill not built yet)")
 
     # ---- Stage 3a: .pqcignore with required reasons ----
-    import json
     scan_script = os.path.join(skill_root, "scripts", "scan_repo.py")
     with tempfile.TemporaryDirectory() as ig_dir:
         with open(os.path.join(ig_dir, "keep.py"), "w", encoding="utf-8") as f:

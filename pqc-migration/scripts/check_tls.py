@@ -92,6 +92,17 @@ def handshake(host, port, groups=None):
     return rc, out
 
 
+def handshake_failure(rc, output):
+    """A failed default probe is inconclusive without a protocol-version error."""
+    protocol_rejected = re.search(
+        r"(?im)^[ \t]*(?:[0-9a-f]+:)?error:[0-9a-f]+:SSL routines:[^\r\n]*:"
+        r"(?:tlsv1 alert protocol version|unsupported protocol):", output)
+    if rc >= 0 and rc not in (124, 127) and protocol_rejected:
+        return "NO_TLS13", "The endpoint rejected the TLS 1.3 protocol version. Hybrid PQ key exchange needs TLS 1.3."
+    reason = "TLS probe timed out" if rc == 124 else f"TLS probe failed (openssl exit code {rc})"
+    return "ERROR", reason + "; TLS 1.3 support could not be determined. Check the endpoint/network and retry."
+
+
 def check(host, port):
     result = {"host": host, "port": port, "notes": []}
     if not shutil.which("openssl"):
@@ -120,10 +131,8 @@ def check(host, port):
                     f"Server does not accept {PQ_GROUP}; it negotiated {info.get('group', 'a classical group')}. "
                     "Enable hybrid PQ key exchange (see references/replacements.md).")
             else:
-                result["verdict"] = "NO_TLS13"
-                result["notes"].append(
-                    "TLS 1.3 handshake failed. Hybrid PQ key exchange needs TLS 1.3, "
-                    "or the host/port is unreachable.")
+                result["verdict"], note = handshake_failure(rc2, out2)
+                result["notes"].append(note)
     else:
         rc, out = handshake(host, port)
         info = parse_handshake(out)
@@ -133,8 +142,8 @@ def check(host, port):
             f"PQ test was skipped. Upgrade OpenSSL, or check with a browser-based tool "
             f"(e.g. Cloudflare Radar's PQ check) or `curl --curves {PQ_GROUP}` on a PQ-capable curl.")
         if not handshake_succeeded(info):
-            result["verdict"] = "NO_TLS13"
-            result["notes"].append("TLS 1.3 handshake failed: host unreachable or TLS 1.3 not enabled.")
+            result["verdict"], note = handshake_failure(rc, out)
+            result["notes"].append(note)
         else:
             result["notes"].append(f"Classical handshake works: {info.get('protocol')}, group {info.get('group', '?')}.")
 

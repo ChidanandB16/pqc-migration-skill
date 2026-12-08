@@ -1,6 +1,7 @@
 # Unreleased
 
 - TLS checker: explain the bracket requirement for bare IPv6 targets before parsing the port; bracketed IPv6 targets remain supported.
+- TLS checker: report connection/DNS failures, timeouts and other inconclusive handshakes as `ERROR` on both local OpenSSL version paths; retain `NO_TLS13` for explicit protocol-version rejections.
 
 # pqc-migration v0.1.0-beta.1 (Pre-release)
 
