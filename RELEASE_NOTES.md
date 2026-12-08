@@ -1,5 +1,6 @@
 # Unreleased
 
+- The command installer now reports a clear error when `--dest` points to an existing file.
 - TLS checker: explain the bracket requirement for bare IPv6 targets before parsing the port; bracketed IPv6 targets remain supported.
 - TLS checker: report connection/DNS failures, timeouts and other inconclusive handshakes as `ERROR` on both local OpenSSL version paths; retain `NO_TLS13` for explicit protocol-version rejections.
 
