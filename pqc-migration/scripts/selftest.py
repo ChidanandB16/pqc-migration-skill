@@ -37,6 +37,12 @@ CASES = [
     ("js/jwt.js", "jwt.sign(p, k, { algorithm: 'ES256' });\njwt.sign(p, k, { algorithm: 'RS256' });\n",
      {"jwt-sig"}, set()),
     ("sh/gen.sh", 'ssh-keygen -t ed25519\nopenssl genrsa -out k.pem 2048\n', {"ecc-keygen", "rsa-keygen"}, set()),
+    ("sh/genpkey.sh", 'openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048\n'
+                      'openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256\n'
+                      'openssl genpkey -algorithm ED25519\n',
+     {"rsa-keygen", "ecc-keygen"}, set()),
+    ("sh/genpkey.ok", 'openssl genpkey -algorithm X448\nopenssl genpkey -algorithm ML-KEM-768\n',
+     set(), {"rsa-keygen", "ecc-keygen"}),
     ("sh/sign.sh", 'gpg --detach-sign release.tar.gz\ngpg --clearsign notes.txt\ngpg -s file.bin\n',
      {"codesign"}, set()),
     ("sh/verify.sh", 'gpg --verify release.tar.gz.asc\ngpg --status-fd 1 -k\n',
