@@ -68,6 +68,8 @@ CASES = [
     ("docs/ssh-config.txt", 'Host example\n  IdentityFile ~/.ssh/id_ed25519\n  # ssh-ed25519 is a key type\n',
      set(), {"key-files"}),
     ("requirements.txt", 'cryptography==42.0.0\n', {"crypto-libs"}, set()),
+    ("Pipfile", 'cryptography = "==42.0.0"\n', {"crypto-libs"}, set()),
+    ("Directory.Packages.props", '<PackageVersion Include="jose-jwt" Version="4.1.0" />\n', {"crypto-libs"}, set()),
     ("pyproject.toml", 'dependencies = [\n  "jwcrypto >= 1.5.0",\n]\n', {"crypto-libs"}, set()),
     ("go/pgp.go", 'openpgp.Encrypt(w, entities, nil, nil, nil)\n', {"pgp-encrypt"}, set()),
     ("adv/csp.tf", 'routing_http_response_content_security_policy_header_value = null\n', set(), {"tls-policy"}),
