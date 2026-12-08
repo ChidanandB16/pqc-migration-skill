@@ -84,7 +84,7 @@ RULES = [
      r"(SignPKCS1v15|SignPSS|SHA\d+withRSA|SHA\d+withECDSA|createSign\(|createVerify\(|RSA_sign|rsa\.sign|rsa\.verify|ssh-rsa|ecdsa-sha2)",
      "Classical signing/verification. Long-lived signatures (code, firmware, documents) are higher priority.", None),
     ("codesign", "signature", "MEDIUM",
-     r"(gpg\s+--sign|cosign\s+sign|signtool|jarsigner|codesign\s|minisign|openssl\s+dgst\s+-sign)",
+     r"(gpg\s+(?:--(?:sign|detach-sign|clearsign)|-s\b)|cosign\s+sign|signtool|jarsigner|codesign\s|minisign|openssl\s+dgst\s+-sign)",
      "Code/artifact signing. Long-lived: plan ML-DSA / SLH-DSA (or hybrid) as tooling matures.", None),
 
     # ---- Key / cert material ----
